@@ -200,7 +200,9 @@ function productionDay(n,startDate,skipWeekends,offDays){
   return new Date(d);
 }
 
-/** 批次制生產計畫：同一口味 batch_size 包為一批 */
+/** 批次制生產計畫：同一口味 batch_size 包為一批
+ *  已經做好的成品（成品庫存）先分給訂單，只排「還沒做的」，
+ *  所以提前做完，後面的排程會自動往前移。 */
 function buildPlan(S,groupId){
   const prod=S.settings.production||{};
   const perDay=Number(prod.packs_per_day)||10;
@@ -210,52 +212,67 @@ function buildPlan(S,groupId){
   const offDays=new Set((prod.off_days||[]).concat(prod.calendar_off_days||[]));
   const pickupOffset=prod.pickup_offset_days!=null?Number(prod.pickup_offset_days):2;
   const group=S.groups.find(g=>g.id===groupId);
-  if(!group) return {days:[],flavors:[],readyByOrder:{},batchSize,batchesPerDay,readyDate:()=>'—'};
-  const start=parseDate(group.start_date||todayKey());
+  if(!group) return {days:[],history:[],flavors:[],readyByOrder:{},batchSize,batchesPerDay,readyDate:()=>'—'};
+  const today=todayKey();
 
   const itemById={}; S.items.forEach(i=>itemById[i.id]=i);
   const linesByOrder={};
   S.orderItems.forEach(l=>{(linesByOrder[l.order_id]=linesByOrder[l.order_id]||[]).push(l);});
+  const capLines=o=>(linesByOrder[o.id]||[])
+    .filter(l=>itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
+    .sort((a,b)=>(itemById[a.item_id].sort_order||0)-(itemById[b.item_id].sort_order||0));
   const orders=S.orders.filter(o=>o.group_id===groupId&&o.status!=='cancelled')
     .sort((a,b)=>(a.order_no||0)-(b.order_no||0));
+  const logGroup=p=>groupOfTime(S,String(p.produced_on).slice(0,10)+'T12:00:00+08:00');
 
-  const demand={},firstSeq={},alloc={};
-  orders.forEach((o,idx)=>{
-    (linesByOrder[o.id]||[])
-      .filter(l=>itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
-      .sort((a,b)=>(itemById[a.item_id].sort_order||0)-(itemById[b.item_id].sort_order||0))
-      .forEach(l=>{
-        demand[l.item_id]=(demand[l.item_id]||0)+l.qty;
-        if(firstSeq[l.item_id]==null) firstSeq[l.item_id]=idx;
-        (alloc[l.item_id]=alloc[l.item_id]||[]).push({orderNo:o.order_no,qty:l.qty});
-      });
+  // 成品庫存：先保留給「最近 45 天還有在生產」的前面團次中還沒出貨的訂單，剩下的才給這一團
+  const avail={}; (S.finStock||[]).forEach(f=>avail[f.id]=Math.max(0,Number(f.stock)||0));
+  const recentFrom=addDaysKey(today,-45);
+  S.groups.filter(e=>e.id<groupId).sort((a,b)=>a.id-b.id).forEach(e=>{
+    const active=S.prod.some(p=>String(p.produced_on).slice(0,10)>=recentFrom&&logGroup(p)===e.id);
+    if(!active) return;
+    S.orders.filter(o=>o.group_id===e.id&&o.status!=='cancelled'&&o.status!=='delivered')
+      .sort((a,b)=>(a.order_no||0)-(b.order_no||0))
+      .forEach(o=>capLines(o).forEach(l=>{ avail[l.item_id]=Math.max(0,(avail[l.item_id]||0)-l.qty); }));
   });
 
-  const flavorIds=Object.keys(demand).sort((a,b)=>firstSeq[a]-firstSeq[b]);
-  // 依訂單順序排批次：#1 需要的先做，再來 #2…；
-  // 上一批多出來的包數先給後面的訂單用，不夠才再開新的一批
+  // 依訂單順序：#1 先拿現有成品，不夠的才排批次；上一批多出來的包數先給後面的訂單
+  const demand={},ready={},firstSeq={},batchesOf={};
   const batches=[], batchList={}, left={};
-  orders.forEach(o=>{
-    (linesByOrder[o.id]||[])
-      .filter(l=>itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
-      .sort((a,b)=>(itemById[a.item_id].sort_order||0)-(itemById[b.item_id].sort_order||0))
-      .forEach(l=>{
-        const f=l.item_id; batchList[f]=batchList[f]||[];
-        while((left[f]||0)<l.qty){
-          const b={itemId:f,batchNo:batchList[f].length,orders:[]};
-          batches.push(b); batchList[f].push(b); left[f]=(left[f]||0)+batchSize;
-        }
-        const made=batchList[f].length*batchSize, end=made-left[f]+l.qty, startQ=end-l.qty;
-        for(let bi=Math.floor(startQ/batchSize);bi<=Math.ceil(end/batchSize)-1;bi++){
-          const b=batchList[f][bi]; if(b&&b.orders.indexOf(o.order_no)<0) b.orders.push(o.order_no);
-        }
-        left[f]-=l.qty;
-      });
+  orders.forEach((o,idx)=>{
+    const delivered=o.status==='delivered';
+    batchesOf[o.order_no]=[];
+    capLines(o).forEach(l=>{
+      const f=l.item_id;
+      demand[f]=(demand[f]||0)+l.qty;
+      if(firstSeq[f]==null) firstSeq[f]=idx;
+      if(delivered){ ready[f]=(ready[f]||0)+l.qty; return; }
+      let q=l.qty;
+      const fromStock=Math.min(q,avail[f]||0);
+      if(fromStock){ avail[f]-=fromStock; ready[f]=(ready[f]||0)+fromStock; q-=fromStock; }
+      if(!q) return;
+      batchList[f]=batchList[f]||[];
+      while((left[f]||0)<q){
+        const b={itemId:f,batchNo:batchList[f].length,orders:[]};
+        batches.push(b); batchList[f].push(b); left[f]=(left[f]||0)+batchSize;
+      }
+      const made=batchList[f].length*batchSize, end=made-left[f]+q, startQ=end-q;
+      for(let bi=Math.floor(startQ/batchSize);bi<=Math.ceil(end/batchSize)-1;bi++){
+        const b=batchList[f][bi];
+        if(b&&b.orders.indexOf(o.order_no)<0){ b.orders.push(o.order_no); batchesOf[o.order_no].push(b); }
+      }
+      left[f]-=q;
+    });
   });
+
+  // 從哪天開始排：開團日與今天取較晚；今天已經登記過生產，就從明天開始
+  let startKey=group.start_date&&group.start_date>today?String(group.start_date).slice(0,10):today;
+  if(startKey===today&&S.prod.some(p=>String(p.produced_on).slice(0,10)===today)) startKey=addDaysKey(today,1);
+
   // 逐日排：每天的批數上限 = 特殊產能日設定（day_caps）或預設 batchesPerDay，
   // 0 批或休假日就跳過，排不下的自動往後移
   const caps=prod.day_caps||{};
-  const slots=[]; const cur=new Date(start);
+  const slots=[]; const cur=parseDate(startKey);
   const nextSlot=()=>{
     for(let g=0;g<3000;g++){
       const d=new Date(cur), k=dateKey(d), wd=d.getDay(); cur.setDate(cur.getDate()+1);
@@ -275,21 +292,10 @@ function buildPlan(S,groupId){
   });
   const slotDate=di=>slots[di-1]?slots[di-1].date:null;
 
-  const batchDay={};
-  batches.forEach(b=>{ batchDay[b.itemId+'#'+b.batchNo]=b.dayIndex; });
+  // 可取貨：0 = 現有成品已備好；n = 第 n 個排程日做好
   const readyByOrder={};
-  flavorIds.forEach(f=>{
-    let cum=0;
-    (alloc[f]||[]).forEach(a=>{
-      cum+=a.qty;
-      const di=batchDay[f+'#'+(Math.ceil(cum/batchSize)-1)];
-      if(di!=null) readyByOrder[a.orderNo]=Math.max(readyByOrder[a.orderNo]||0,di);
-    });
-  });
-
-  const producedByDate={};
-  S.prod.forEach(p=>{ const k=String(p.produced_on).slice(0,10);
-    producedByDate[k]=(producedByDate[k]||0)+Number(p.packs); });
+  orders.forEach(o=>{ if(o.status==='delivered') return;
+    readyByOrder[o.order_no]=batchesOf[o.order_no].reduce((m,b)=>Math.max(m,b.dayIndex),0); });
 
   const byDay={};
   batches.forEach(b=>{ (byDay[b.dayIndex]=byDay[b.dayIndex]||[]).push(b); });
@@ -303,18 +309,31 @@ function buildPlan(S,groupId){
     orderNos.sort((a,b)=>a-b);
     return {dayIndex:di,dateKey:k,dateText:dateText(d),items,orderNos,cap:slot.cap,customCap:slot.custom,
       totalBatches:byDay[di].length,totalPacks:byDay[di].length*batchSize,
-      materials:calcMaterials(byItemPacks,S.recipes),produced:producedByDate[k]||0};
+      materials:calcMaterials(byItemPacks,S.recipes)};
   });
 
+  // 這一團已經登記的生產紀錄（依登記日期）
+  const hist={};
+  S.prod.filter(p=>logGroup(p)===groupId).forEach(p=>{
+    const k=String(p.produced_on).slice(0,10);
+    const h=hist[k]=hist[k]||{};
+    h[p.item_id]=(h[p.item_id]||0)+Number(p.packs);
+  });
+  const history=Object.keys(hist).sort().map(k=>{
+    const items=Object.keys(hist[k]).map(id=>({itemId:id,name:(itemById[id]||{}).name||id,packs:hist[k][id]}));
+    return {dateKey:k,dateText:dateText(parseDate(k)),items,totalPacks:items.reduce((s,i)=>s+i.packs,0)};
+  });
+
+  const flavorIds=Object.keys(demand).sort((a,b)=>firstSeq[a]-firstSeq[b]);
   const flavors=flavorIds.map(f=>{
-    const b=Math.ceil(demand[f]/batchSize);
-    return {itemId:f,name:(itemById[f]||{}).name||f,demand:demand[f],
-      batches:b,made:b*batchSize,surplus:b*batchSize-demand[f]};
+    const need=Math.max(0,demand[f]-(ready[f]||0)), b=(batchList[f]||[]).length;
+    return {itemId:f,name:(itemById[f]||{}).name||f,demand:demand[f],ready:ready[f]||0,need,
+      batches:b,made:b*batchSize,surplus:b*batchSize-need};
   });
 
-  return {days,flavors,readyByOrder,batchSize,batchesPerDay,
-    // 可取貨日 = 製作日 + pickup_offset_days（預設 2 天）
-    readyDate:di=>{ const d=di&&slotDate(di); if(!d) return '—';
+  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,
+    // 可取貨日 = 製作日 + pickup_offset_days（預設 2 天）；0 = 已備好
+    readyDate:di=>{ if(di===0) return '✅ 已備好'; const d=di&&slotDate(di); if(!d) return '—';
       const p=new Date(d); p.setDate(p.getDate()+pickupOffset); return dateText(p); }};
 }
 
@@ -525,8 +544,14 @@ function viewDash(){
       '<div class="value" style="color:'+(lacking.length?'var(--danger)':'var(--ok)')+'">'+lacking.length+'</div>'+
       '<div class="foot">未來 7 個生產日</div></div></div>';
 
+  const todayDone=(PLAN.history||[]).filter(d=>d.dateKey===today)[0];
   h+='<div class="card"><h2>📋 今天要做的量<span class="sub">'+dateText(new Date())+'</span></h2>';
-  if(!todayPlan) h+='<div class="empty">今天沒有排定的製作項目。</div>';
+  if(todayDone) h+='<div class="banner info" style="margin-bottom:10px">✅ 今天已登記：'+
+    todayDone.items.map(i=>esc(i.name)+' '+i.packs+' 包').join('、')+'。接下來的排程已經扣掉這些、自動往前移。</div>';
+  if(!todayPlan) h+='<div class="empty">'+(todayDone?'今天的份做完了 👍':'今天沒有排定的製作項目。')+'</div>'+
+    '<div style="margin-top:12px" class="inline">'+
+    '<button class="btn ghost" onclick="openProduce(null)">'+(todayDone?'再登記今天多做的':'登記今日生產')+'</button>'+
+    '<span style="font-size:12px;color:var(--muted)">提前做了後面的份，也登記在今天就好</span></div>';
   else{
     h+='<div class="scroll"><table><thead><tr><th>口味</th><th class="num">批數</th>'+
        '<th class="num">包數</th></tr></thead><tbody>';
@@ -541,9 +566,9 @@ function viewDash(){
   h+='</div>';
 
   if(surplus>0){
-    const dt=PLAN.flavors.reduce((s,f)=>s+f.demand,0);
+    const dt=PLAN.flavors.reduce((s,f)=>s+f.need,0);
     const mt=PLAN.flavors.reduce((s,f)=>s+f.made,0);
-    h+='<div class="banner info">📦 因為一批固定 '+PLAN.batchSize+' 包，訂單需求 '+dt+
+    h+='<div class="banner info">📦 因為一批固定 '+PLAN.batchSize+' 包，還缺的 '+dt+
       ' 包實際要做 <b>'+mt+' 包</b>，多出的 <b>'+surplus+' 包</b>會進成品庫存。</div>';
   }
 
@@ -565,15 +590,14 @@ function viewDash(){
   h+='</div>';
 
   h+='<div class="card"><h2>🗓 接下來的安排</h2>';
-  if(!upcoming.length) h+='<div class="empty">目前沒有待生產的批次。</div>';
+  if(!upcoming.length) h+='<div class="empty">'+(PLAN.flavors.length?'訂單需要的都做好了 🎉 剩下出貨就好。':'目前沒有待生產的批次。')+'</div>';
   else{
     h+='<div class="scroll"><table><thead><tr><th>日期</th><th>製作內容</th>'+
        '<th class="num">合計</th></tr></thead><tbody>';
-    upcoming.slice(0,7).forEach(d=>h+='<tr'+(d.produced>=d.totalPacks?' class="dim"':'')+'>'+
+    upcoming.slice(0,7).forEach(d=>h+='<tr>'+
       '<td><b>'+d.dateText+'</b></td><td>'+
       d.items.map(i=>esc(i.name)+' <b>'+i.batches+'</b>批').join('、')+'</td>'+
-      '<td class="num">'+d.totalPacks+' 包'+
-      (d.produced>=d.totalPacks?' <span class="pill ok">已完成</span>':'')+'</td></tr>');
+      '<td class="num">'+d.totalPacks+' 包</td></tr>');
     h+='</tbody></table></div>';
   }
   return h+'</div>';
@@ -588,37 +612,45 @@ function viewPlan(){
     PLAN.batchesPerDay+' 批</b>'+(prod.skip_weekends!==false?'，跳過週末':'，週末照常生產')+
     (allOffDays(prod).filter(k=>k>=today).length?'，休假日 '+allOffDays(prod).filter(k=>k>=today).map(k=>dateText(parseDate(k))).join('、')+' 不生產':'')+'。<br>'+
     '某口味訂 7 包時會做 2 批共 10 包，多的 3 包先給下一張訂單用。<br>'+
-    '📋 <b>排程依訂單順序</b>：#1 需要的口味先做，再來 #2、#3…，越早訂的越早可以出貨。</div>';
+    '📋 <b>排程依訂單順序</b>：#1 需要的口味先做，再來 #2、#3…，越早訂的越早可以出貨。<br>'+
+    '⏩ <b>提前做完</b>：多做的份登記在今天，已入庫的成品會先分給訂單，後面的排程自動往前移。</div>';
 
   if(!PLAN.flavors.length) return h+'<div class="card"><div class="empty">'+
     '這一團還沒有訂單，所以沒有生產計畫。</div></div>';
 
   const dt=PLAN.flavors.reduce((s,f)=>s+f.demand,0);
+  const rt=PLAN.flavors.reduce((s,f)=>s+f.ready,0);
   const mt=PLAN.flavors.reduce((s,f)=>s+f.made,0);
+  const nt=PLAN.flavors.reduce((s,f)=>s+f.need,0);
 
-  h+='<div class="card"><h2>🧮 批次試算<span class="sub">訂單需求 → 實際製作量</span></h2>'+
+  h+='<div class="card"><h2>🧮 批次試算<span class="sub">訂單需求 − 已備好 → 還要做</span></h2>'+
      '<div class="scroll"><table><thead><tr><th>口味</th><th class="num">訂單需求</th>'+
-     '<th class="num">批數</th><th class="num">實際做</th><th class="num">多出</th></tr></thead><tbody>';
-  PLAN.flavors.forEach(f=>h+='<tr><td>'+esc(f.name)+'</td><td class="num">'+f.demand+
-    ' 包</td><td class="num">'+f.batches+' 批</td><td class="num"><b>'+f.made+'</b> 包</td>'+
+     '<th class="num">已備好</th><th class="num">還要做</th><th class="num">實際做</th><th class="num">多出</th></tr></thead><tbody>';
+  PLAN.flavors.forEach(f=>h+='<tr'+(f.batches?'':' class="dim"')+'><td>'+esc(f.name)+'</td><td class="num">'+f.demand+
+    ' 包</td><td class="num">'+(f.ready?f.ready+' 包':'—')+'</td><td class="num">'+(f.batches?f.batches+' 批':'<span class="pill ok">完成</span>')+
+    '</td><td class="num"><b>'+f.made+'</b> 包</td>'+
     '<td class="num">'+(f.surplus>0?'<span class="pill info">+'+f.surplus+'</span>':'—')+'</td></tr>');
-  h+='</tbody><tfoot><tr><td>合計</td><td class="num">'+dt+' 包</td><td class="num">'+
+  h+='</tbody><tfoot><tr><td>合計</td><td class="num">'+dt+' 包</td><td class="num">'+rt+' 包</td><td class="num">'+
      PLAN.flavors.reduce((s,f)=>s+f.batches,0)+' 批</td><td class="num">'+mt+' 包</td>'+
-     '<td class="num">'+(mt-dt>0?'+'+(mt-dt):'—')+'</td></tr></tfoot></table></div></div>';
+     '<td class="num">'+(mt-nt>0?'+'+(mt-nt):'—')+'</td></tr></tfoot></table></div>'+
+     '<div style="font-size:12px;color:var(--muted);margin-top:8px">已備好 = 已出貨 + 成品庫存裡分給這一團的量。</div></div>';
 
   h+='<div class="card"><h2>🗓 每日製作排程</h2><div class="scroll"><table><thead><tr>'+
      '<th>日期</th><th>製作內容</th><th>供應訂單</th><th class="num">批數</th><th class="num">包數</th><th>當天產能</th><th></th>'+
      '</tr></thead><tbody>';
+  (PLAN.history||[]).forEach(d=>{
+    h+='<tr class="dim"><td><b>'+d.dateText+'</b>'+(d.dateKey===today?' <span class="pill ok">今天</span>':'')+'</td>'+
+      '<td>'+d.items.map(i=>esc(i.name)+' '+i.packs+'包').join('<br>')+'</td><td>—</td><td class="num">—</td>'+
+      '<td class="num">'+d.totalPacks+'</td><td></td><td><span class="pill ok">已完成</span></td></tr>';
+  });
   PLAN.days.forEach(d=>{
-    const done=d.produced>=d.totalPacks;
-    h+='<tr'+(d.dateKey<today||done?' class="dim"':'')+'>'+
+    h+='<tr>'+
       '<td><b>'+d.dateText+'</b>'+(d.dateKey===today?' <span class="pill ok">今天</span>':'')+'</td>'+
       '<td>'+d.items.map(i=>esc(i.name)+' <b>'+i.batches+'</b>批 ('+i.packs+'包)').join('<br>')+'</td>'+
       '<td style="font-size:12px">'+(d.orderNos.length?d.orderNos.map(n=>'#'+n).join(' '):'—')+'</td>'+
       '<td class="num">'+d.totalBatches+'</td><td class="num">'+d.totalPacks+'</td>'+
       '<td style="white-space:nowrap">'+capSelect(d.dateKey,d.cap,d.customCap)+'</td>'+
-      '<td>'+(done?'<span class="pill ok">已完成</span>'
-        :'<button class="btn sm ghost" onclick="openProduce(\''+d.dateKey+'\')">登記</button>')+'</td></tr>';
+      '<td>'+('<button class="btn sm ghost" onclick="openProduce(\''+d.dateKey+'\')" title="登記為今天做好的">今天做了</button>')+'</td></tr>';
   });
   h+='</tbody></table></div><div style="font-size:12px;color:var(--muted);margin-top:8px">'+
      '某天做不了那麼多？把「當天產能」改小（例如 1 批），排不下的會自動往後移；改成 0 批就等於那天不生產。'+
@@ -717,7 +749,7 @@ function viewOrders(){
       '<td style="font-size:12px;max-width:250px">'+content+'</td>'+
       '<td class="num">'+o.total_packs+'</td>'+
       '<td class="num">'+fmtMoney(o.total_amount)+'</td>'+
-      '<td style="font-size:12px">'+(di?PLAN.readyDate(di):'—')+
+      '<td style="font-size:12px">'+(di!=null?PLAN.readyDate(di):'—')+
         (o.note?'<div style="font-size:11px;color:var(--warn);margin-top:2px">📝 '+esc(o.note)+'</div>':'')+'</td>'+
       '<td><button class="btn sm '+(o.paid?'plain':'ghost')+'" onclick="togglePaid('+o.id+','+(!o.paid)+')">'+
         (o.paid?'✓ 已收':'未收')+'</button></td>'+
@@ -1045,25 +1077,30 @@ async function busy(btnSel, fn){
   finally{ if(btn){ btn.disabled=false; btn.innerHTML=old; } }
 }
 
+// 登記生產一律記在「今天」：提前做了後面幾天的份，也登記在今天，
+// 成品入庫後排程會自動扣掉、往前移。dk = 從哪一天的排程帶入預設數量（可不給）
 function openProduce(dk){
-  const day=PLAN.days.filter(d=>d.dateKey===dk)[0]; if(!day) return;
-  const rows=day.items.map(i=>'<tr><td>'+esc(i.name)+'</td>'+
-    '<td class="num" style="color:var(--muted)">'+i.batches+' 批</td>'+
+  const today=todayKey();
+  const day=dk?PLAN.days.filter(d=>d.dateKey===dk)[0]:null;
+  const planned={}; (day?day.items:[]).forEach(i=>planned[i.itemId]=i.packs);
+  const inPlan={}; PLAN.flavors.forEach(f=>inPlan[f.itemId]=f);
+  const list=S.items.filter(i=>i.counts_capacity&&(i.active||inPlan[i.id]))
+    .sort((a,b)=>(planned[b.id]?1:0)-(planned[a.id]?1:0)||(a.sort_order||0)-(b.sort_order||0));
+  const rows=list.map(i=>{ const f=inPlan[i.id];
+    return '<tr><td>'+esc(i.name)+'</td>'+
+    '<td class="num" style="color:var(--muted)">'+(f&&f.batches?f.batches+' 批':'—')+'</td>'+
     '<td class="num"><input class="qty" type="number" min="0" step="'+PLAN.batchSize+
-    '" value="'+i.packs+'" data-id="'+i.itemId+'"></td></tr>').join('');
-  const need=Object.keys(day.materials).map(mid=>{
-    const m=S.materials.filter(x=>x.id===mid)[0];
-    return esc(m.name)+' '+fmtNum(day.materials[mid])+esc(m.unit);
-  }).join('、');
-  modal('<h3>登記生產 — '+day.dateText+'</h3>'+
-    '<div class="scroll"><table><thead><tr><th>口味</th><th class="num">計畫</th>'+
-    '<th class="num">實際做了（包）</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
-    '<div style="font-size:12px;color:var(--muted);margin-top:10px">依計畫將耗用：'+need+
-    '<br>送出後自動扣原料、成品入庫。</div>'+
+    '" value="'+(planned[i.id]||0)+'" data-id="'+i.id+'"></td></tr>'; }).join('');
+  modal('<h3>登記今天做好的 — '+dateText(parseDate(today))+'</h3>'+
+    (day&&day.dateKey!==today?'<div class="banner info" style="margin-bottom:10px">已帶入 '+day.dateText+
+      ' 排程的數量。提前做的一樣登記在今天，後面的排程會自動往前移。</div>':'')+
+    '<div class="scroll"><table><thead><tr><th>口味</th><th class="num">還要做</th>'+
+    '<th class="num">今天做了（包）</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+    '<div style="font-size:12px;color:var(--muted);margin-top:10px">送出後依配方自動扣原料、成品入庫。</div>'+
     '<div class="row-end"><button class="btn ghost" onclick="closeModal()">取消</button>'+
-    '<button class="btn" id="doProduceBtn" onclick="doProduce(\''+dk+'\')">確認登記</button></div>');
+    '<button class="btn" id="doProduceBtn" onclick="doProduce()">確認登記</button></div>');
 }
-async function doProduce(dk){
+async function doProduce(){
   const entries=[];
   document.querySelectorAll('.modal input[data-id]').forEach(i=>{
     const p=Math.max(0,Math.floor(Number(i.value)||0));
@@ -1071,8 +1108,8 @@ async function doProduce(dk){
   });
   if(!entries.length){ toast('請至少填一個大於 0 的數量',true); return; }
   await busy('#doProduceBtn', async()=>{
-    try{ await api('recordProduction',{dateKey:dk,entries:entries});
-      closeModal(); toast('已登記生產，原料已扣除、成品已入庫'); await reload();
+    try{ await api('recordProduction',{dateKey:todayKey(),entries:entries});
+      closeModal(); toast('已登記生產，原料已扣除、成品已入庫，排程已更新'); await reload();
     }catch(e){ toast(e.message,true); }
   });
 }
