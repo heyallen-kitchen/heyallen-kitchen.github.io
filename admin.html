@@ -526,23 +526,18 @@ function viewDash(){
   const today=todayKey();
   const todayPlan=PLAN.days.filter(d=>d.dateKey===today)[0];
   const upcoming=PLAN.days.filter(d=>d.dateKey>=today);
-  const shortage=calcShortage(S,PLAN,7);
-  const lacking=shortage.filter(s=>s.shortage>0);
-  const low=shortage.filter(s=>s.belowSafety&&s.shortage<=0);
   const sum=calcSummary(S,GID);
   const g=S.groups.filter(x=>x.id===GID)[0]||{};
   const surplus=PLAN.flavors.reduce((s,f)=>s+f.surplus,0);
 
-  let h='<div class="grid c4" style="margin-bottom:14px">'+
+  let h='<div class="grid c3" style="margin-bottom:14px">'+
     '<div class="stat"><div class="label">訂單包數</div><div class="value">'+sum.totalPacks+'</div>'+
       '<div class="foot">上限 '+(g.max_packs||0)+' 包，剩 '+Math.max(0,(g.max_packs||0)-sum.totalPacks)+'</div></div>'+
     '<div class="stat"><div class="label">營收</div><div class="value">'+fmtMoney(sum.revenue)+'</div>'+
       '<div class="foot">'+sum.orders.length+' 筆訂單</div></div>'+
     '<div class="stat"><div class="label">待出貨</div><div class="value">'+
       sum.orders.filter(o=>o.status!=='delivered').length+'</div><div class="foot">尚未交付</div></div>'+
-    '<div class="stat"><div class="label">缺料品項</div>'+
-      '<div class="value" style="color:'+(lacking.length?'var(--danger)':'var(--ok)')+'">'+lacking.length+'</div>'+
-      '<div class="foot">未來 7 個生產日</div></div></div>';
+    '</div>';
 
   const todayDone=(PLAN.history||[]).filter(d=>d.dateKey===today)[0];
   h+='<div class="card"><h2>📋 今天要做的量<span class="sub">'+dateText(new Date())+'</span></h2>';
@@ -571,23 +566,6 @@ function viewDash(){
     h+='<div class="banner info">📦 因為一批固定 '+PLAN.batchSize+' 包，還缺的 '+dt+
       ' 包實際要做 <b>'+mt+' 包</b>，多出的 <b>'+surplus+' 包</b>會進成品庫存。</div>';
   }
-
-  h+='<div class="card"><h2>⚠️ 原料狀況<span class="sub">未來 7 個生產日</span></h2>';
-  if(!lacking.length&&!low.length) h+='<div class="empty">原料充足 👍</div>';
-  else{
-    h+='<div class="scroll"><table><thead><tr><th>原料</th><th class="num">7日需求</th>'+
-       '<th class="num">現有</th><th class="num">缺口</th><th>狀態</th></tr></thead><tbody>';
-    lacking.concat(low).forEach(s=>h+='<tr><td>'+esc(s.name)+'</td>'+
-      '<td class="num">'+fmtNum(s.required)+' '+esc(s.unit)+'</td>'+
-      '<td class="num">'+fmtNum(s.stock)+' '+esc(s.unit)+'</td>'+
-      '<td class="num" style="color:'+(s.shortage>0?'var(--danger)':'inherit')+'">'+
-        (s.shortage>0?fmtNum(s.shortage)+' '+esc(s.unit):'—')+'</td>'+
-      '<td>'+(s.shortage>0?'<span class="pill danger">要補貨</span>'
-        :'<span class="pill warn">低於安全量</span>')+'</td></tr>');
-    h+='</tbody></table></div><div style="margin-top:10px">'+
-       '<button class="btn ghost" onclick="go(\'stock\')">去補貨</button></div>';
-  }
-  h+='</div>';
 
   h+='<div class="card"><h2>🗓 接下來的安排</h2>';
   if(!upcoming.length) h+='<div class="empty">'+(PLAN.flavors.length?'訂單需要的都做好了 🎉 剩下出貨就好。':'目前沒有待生產的批次。')+'</div>';
