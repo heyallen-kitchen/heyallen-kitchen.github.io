@@ -236,6 +236,10 @@ function buildPlan(S,groupId){
       .forEach(o=>capLines(o).forEach(l=>{ avail[l.item_id]=Math.max(0,(avail[l.item_id]||0)-l.qty); }));
   });
 
+  // 舊的團（不是最新一團、最近 45 天也沒有生產紀錄）視為已結束，不再排生產
+  const newestId=Math.max.apply(null,S.groups.map(g=>g.id));
+  const finished=groupId!==newestId&&!S.prod.some(p=>String(p.produced_on).slice(0,10)>=recentFrom&&logGroup(p)===groupId);
+
   // 依訂單順序：#1 先拿現有成品，不夠的才排批次；上一批多出來的包數先給後面的訂單
   const demand={},ready={},firstSeq={},batchesOf={};
   const batches=[], batchList={}, left={};
@@ -246,7 +250,7 @@ function buildPlan(S,groupId){
       const f=l.item_id;
       demand[f]=(demand[f]||0)+l.qty;
       if(firstSeq[f]==null) firstSeq[f]=idx;
-      if(delivered){ ready[f]=(ready[f]||0)+l.qty; return; }
+      if(delivered||finished){ ready[f]=(ready[f]||0)+l.qty; return; }
       let q=l.qty;
       const fromStock=Math.min(q,avail[f]||0);
       if(fromStock){ avail[f]-=fromStock; ready[f]=(ready[f]||0)+fromStock; q-=fromStock; }
@@ -294,7 +298,7 @@ function buildPlan(S,groupId){
 
   // 可取貨：0 = 現有成品已備好；n = 第 n 個排程日做好
   const readyByOrder={};
-  orders.forEach(o=>{ if(o.status==='delivered') return;
+  orders.forEach(o=>{ if(o.status==='delivered'||finished) return;
     readyByOrder[o.order_no]=batchesOf[o.order_no].reduce((m,b)=>Math.max(m,b.dayIndex),0); });
 
   const byDay={};
