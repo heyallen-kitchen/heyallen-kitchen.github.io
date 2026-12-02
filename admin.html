@@ -653,26 +653,7 @@ function viewPlan(){
 
 /* ---------- 庫存 ---------- */
 function viewStock(){
-  const shortage=calcShortage(S,PLAN,7);
-  const byId={}; shortage.forEach(s=>byId[s.id]=s);
-  let h='<div class="card"><h2>🥬 原料庫存<span class="sub">'+
-    '「進貨」加入採購量，「盤點」直接更正為實際數量</span></h2>'+
-    '<div class="scroll"><table><thead><tr><th>原料</th><th class="num">現有</th>'+
-    '<th class="num">安全量</th><th class="num">7日需求</th><th>狀態</th><th></th></tr></thead><tbody>';
-  S.matStock.forEach(m=>{
-    const s=byId[m.id]||{required:0,shortage:0}, stock=Number(m.stock)||0;
-    const tag=s.shortage>0?'<span class="pill danger">要補貨</span>'
-      :(stock<Number(m.safety_stock)?'<span class="pill warn">偏低</span>'
-      :'<span class="pill ok">充足</span>');
-    h+='<tr><td>'+esc(m.name)+'</td><td class="num"><b>'+fmtNum(stock)+'</b> '+esc(m.unit)+'</td>'+
-      '<td class="num">'+fmtNum(m.safety_stock)+'</td><td class="num">'+fmtNum(s.required)+'</td>'+
-      '<td>'+tag+'</td><td style="white-space:nowrap">'+
-      '<button class="btn sm" onclick="openStock(\'material\',\''+m.id+'\',\'add\')">進貨</button> '+
-      '<button class="btn sm ghost" onclick="openStock(\'material\',\''+m.id+'\',\'set\')">盤點</button>'+
-      '</td></tr>';
-  });
-  h+='</tbody></table></div></div>';
-
+  let h='';
   const need={};
   S.orders.filter(o=>o.group_id===GID&&o.status!=='delivered'&&o.status!=='cancelled')
     .forEach(o=>S.orderItems.filter(l=>l.order_id===o.id)
@@ -1090,7 +1071,17 @@ async function doProduce(){
   });
   if(!entries.length){ toast('請至少填一個大於 0 的數量',true); return; }
   await busy('#doProduceBtn', async()=>{
-    try{ await api('recordProduction',{dateKey:todayKey(),entries:entries});
+    try{
+      // 原料庫存已不追蹤：資料庫登記生產時會檢查原料夠不夠，不夠就先自動補足，避免登記失敗
+      const req={}; entries.forEach(e=>S.recipes.filter(r=>r.item_id===e.item_id)
+        .forEach(r=>req[r.material_id]=(req[r.material_id]||0)+Number(r.qty_per_pack)*e.packs));
+      for(const mid of Object.keys(req)){
+        const m=S.matStock.filter(x=>x.id===mid)[0];
+        const lack=req[mid]-(m?Number(m.stock)||0:0);
+        if(lack>0) await api('addMovement',{kind:'adjust',target:'material',refId:mid,
+          delta:Math.ceil(lack*1000)/1000,note:'自動補足（不追蹤原料庫存）'});
+      }
+      await api('recordProduction',{dateKey:todayKey(),entries:entries});
       closeModal(); toast('已登記生產，原料已扣除、成品已入庫，排程已更新'); await reload();
     }catch(e){ toast(e.message,true); }
   });
