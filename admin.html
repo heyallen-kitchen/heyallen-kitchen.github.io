@@ -200,10 +200,61 @@ function productionDay(n,startDate,skipWeekends,offDays){
   return new Date(d);
 }
 
+/** 急單（settings.production.priority_orders = [訂單 id]）：不分團次，
+ *  先拿成品庫存、從今天（今天已登記生產就從明天）開始最先排，佔掉那幾天的產能。 */
+function priorityPlan(S){
+  const prod=S.settings.production||{};
+  const batchSize=Math.max(1,Number(prod.batch_size)||5);
+  const batchesPerDay=Math.max(1,Math.floor((Number(prod.packs_per_day)||10)/batchSize));
+  const skipWk=prod.skip_weekends!==false;
+  const offDays=new Set((prod.off_days||[]).concat(prod.calendar_off_days||[]));
+  const caps=prod.day_caps||{};
+  const capOf=k=>caps[k]!=null?Number(caps[k]):batchesPerDay;
+  const ids=(prod.priority_orders||[]).map(Number);
+  const itemById={}; S.items.forEach(i=>itemById[i.id]=i);
+  const orders=ids.map(id=>S.orders.find(o=>o.id===id))
+    .filter(o=>o&&o.status!=='cancelled'&&o.status!=='delivered');
+  const avail={}; (S.finStock||[]).forEach(f=>avail[f.id]=Math.max(0,Number(f.stock)||0));
+  const consumed={}, perOrder={}, batches=[], batchList={}, left={};
+  orders.forEach(o=>{
+    const po=perOrder[o.id]={fromStock:{},batches:[]};
+    S.orderItems.filter(l=>l.order_id===o.id&&itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
+      .forEach(l=>{
+        const f=l.item_id; let q=l.qty;
+        const fs=Math.min(q,avail[f]||0);
+        if(fs){ avail[f]-=fs; consumed[f]=(consumed[f]||0)+fs; po.fromStock[f]=(po.fromStock[f]||0)+fs; q-=fs; }
+        if(!q) return;
+        batchList[f]=batchList[f]||[];
+        while((left[f]||0)<q){
+          const b={itemId:f,batchNo:batchList[f].length,orders:[],orderIds:[],pri:true};
+          batches.push(b); batchList[f].push(b); left[f]=(left[f]||0)+batchSize;
+        }
+        const made=batchList[f].length*batchSize, end=made-left[f]+q, startQ=end-q;
+        for(let bi=Math.floor(startQ/batchSize);bi<=Math.ceil(end/batchSize)-1;bi++){
+          const b=batchList[f][bi];
+          if(b&&b.orderIds.indexOf(o.id)<0){ b.orderIds.push(o.id); b.orders.push(o.order_no); po.batches.push(b); }
+        }
+        left[f]-=q;
+      });
+  });
+  const today=todayKey();
+  let k=S.prod.some(p=>String(p.produced_on).slice(0,10)===today)?addDaysKey(today,1):today;
+  const usedOn={};
+  batches.forEach(b=>{
+    for(let g=0;g<3000;g++){
+      const d=parseDate(k), wd=d.getDay();
+      if(!(skipWk&&(wd===0||wd===6))&&!offDays.has(k)&&(usedOn[k]||0)<capOf(k)){ usedOn[k]=(usedOn[k]||0)+1; b.dateKey=k; break; }
+      k=addDaysKey(k,1);
+    }
+  });
+  return {ids:orders.map(o=>o.id),consumed,perOrder,batches,usedOn};
+}
+
 /** 批次制生產計畫：同一口味 batch_size 包為一批
  *  已經做好的成品（成品庫存）先分給訂單，只排「還沒做的」，
  *  所以提前做完，後面的排程會自動往前移。 */
-function buildPlan(S,groupId){
+function buildPlan(S,groupId,opts){
+  opts=opts||{};
   const prod=S.settings.production||{};
   const perDay=Number(prod.packs_per_day)||10;
   const batchSize=Math.max(1,Number(prod.batch_size)||5);
@@ -226,12 +277,13 @@ function buildPlan(S,groupId){
   const logGroup=p=>groupOfTime(S,String(p.produced_on).slice(0,10)+'T12:00:00+08:00');
 
   // 成品庫存：先保留給「最近 45 天還有在生產」的前面團次中還沒出貨的訂單，剩下的才給這一團
-  const avail={}; (S.finStock||[]).forEach(f=>avail[f.id]=Math.max(0,Number(f.stock)||0));
+  const PRI=priorityPlan(S);
+  const avail={}; (S.finStock||[]).forEach(f=>avail[f.id]=Math.max(0,Number(f.stock)||0)-(PRI.consumed[f.id]||0));
   const recentFrom=addDaysKey(today,-45);
   S.groups.filter(e=>e.id<groupId).sort((a,b)=>a.id-b.id).forEach(e=>{
     const active=S.prod.some(p=>String(p.produced_on).slice(0,10)>=recentFrom&&logGroup(p)===e.id);
     if(!active) return;
-    S.orders.filter(o=>o.group_id===e.id&&o.status!=='cancelled'&&o.status!=='delivered')
+    S.orders.filter(o=>o.group_id===e.id&&o.status!=='cancelled'&&o.status!=='delivered'&&PRI.ids.indexOf(o.id)<0)
       .sort((a,b)=>(a.order_no||0)-(b.order_no||0))
       .forEach(o=>capLines(o).forEach(l=>{ avail[l.item_id]=Math.max(0,(avail[l.item_id]||0)-l.qty); }));
   });
@@ -251,6 +303,7 @@ function buildPlan(S,groupId){
       demand[f]=(demand[f]||0)+l.qty;
       if(firstSeq[f]==null) firstSeq[f]=idx;
       if(delivered||finished){ ready[f]=(ready[f]||0)+l.qty; return; }
+      if(PRI.ids.indexOf(o.id)>=0){ ready[f]=(ready[f]||0)+(PRI.perOrder[o.id].fromStock[f]||0); return; }
       let q=l.qty;
       const fromStock=Math.min(q,avail[f]||0);
       if(fromStock){ avail[f]-=fromStock; ready[f]=(ready[f]||0)+fromStock; q-=fromStock; }
@@ -274,27 +327,31 @@ function buildPlan(S,groupId){
   if(startKey===today&&S.prod.some(p=>String(p.produced_on).slice(0,10)===today)) startKey=addDaysKey(today,1);
 
   // 逐日排：每天的批數上限 = 特殊產能日設定（day_caps）或預設 batchesPerDay，
-  // 0 批或休假日就跳過，排不下的自動往後移
+  // 0 批或休假日就跳過，急單先佔掉的產能要扣掉，排不下的自動往後移
   const caps=prod.day_caps||{};
-  const slots=[]; const cur=parseDate(startKey);
-  const nextSlot=()=>{
-    for(let g=0;g<3000;g++){
-      const d=new Date(cur), k=dateKey(d), wd=d.getDay(); cur.setDate(cur.getDate()+1);
-      if(skipWk&&(wd===0||wd===6)) continue;
-      if(offDays.has(k)) continue;
-      const c=caps[k]!=null?Number(caps[k]):batchesPerDay;
-      if(!(c>0)) continue;
-      slots.push({date:d,cap:c,custom:caps[k]!=null}); return;
-    }
-    slots.push({date:new Date(cur),cap:batchesPerDay,custom:false});
-  };
-  let si=0, used=0;
-  batches.forEach(b=>{
-    if(!slots.length) nextSlot();
-    while(used>=slots[si].cap){ si++; used=0; if(si>=slots.length) nextSlot(); }
-    b.dayIndex=si+1; used++;
+  const capOf=k=>caps[k]!=null?Number(caps[k]):batchesPerDay;
+  const usedOn=Object.assign({},PRI.usedOn);
+  // 前面還在做的團先排，這一團只用剩下的產能（避免同一天排兩團）
+  if(!finished) S.groups.filter(e=>e.id<groupId).sort((a,b)=>a.id-b.id).forEach(e=>{
+    if(!S.prod.some(p=>String(p.produced_on).slice(0,10)>=recentFrom&&logGroup(p)===e.id)) return;
+    const pp=buildPlan(S,e.id,{nested:true});
+    Object.keys(pp.ownUsed||{}).forEach(k=>{ usedOn[k]=(usedOn[k]||0)+pp.ownUsed[k]; });
   });
-  const slotDate=di=>slots[di-1]?slots[di-1].date:null;
+  let ck=startKey;
+  batches.forEach(b=>{
+    for(let g=0;g<3000;g++){
+      const d=parseDate(ck), wd=d.getDay();
+      if(!(skipWk&&(wd===0||wd===6))&&!offDays.has(ck)&&(usedOn[ck]||0)<capOf(ck)){ usedOn[ck]=(usedOn[ck]||0)+1; b.dateKey=ck; break; }
+      ck=addDaysKey(ck,1);
+    }
+  });
+  const ownUsed={}; batches.forEach(b=>{ if(b.dateKey) ownUsed[b.dateKey]=(ownUsed[b.dateKey]||0)+1; });
+  // 急單一律顯示在每一團的生產計畫（那幾天要做的就是它）
+  PRI.batches.forEach(b=>batches.push(b));
+  PRI.ids.forEach(id=>{ const o=orders.find(x=>x.id===id); if(o) batchesOf[o.order_no]=PRI.perOrder[id].batches; });
+  const dayKeys=batches.map(b=>b.dateKey).filter((k,i,a)=>k&&a.indexOf(k)===i).sort();
+  batches.forEach(b=>{ b.dayIndex=dayKeys.indexOf(b.dateKey)+1; });
+  const slotDate=di=>dayKeys[di-1]?parseDate(dayKeys[di-1]):null;
 
   // 可取貨：0 = 現有成品已備好；n = 第 n 個排程日做好
   const readyByOrder={};
@@ -304,14 +361,17 @@ function buildPlan(S,groupId){
   const byDay={};
   batches.forEach(b=>{ (byDay[b.dayIndex]=byDay[b.dayIndex]||[]).push(b); });
   const days=Object.keys(byDay).map(Number).sort((a,b)=>a-b).map(di=>{
-    const d=slotDate(di), k=dateKey(d), slot=slots[di-1];
-    const cnt={}; byDay[di].forEach(b=>cnt[b.itemId]=(cnt[b.itemId]||0)+1);
-    const items=Object.keys(cnt).map(id=>({itemId:id,name:(itemById[id]||{}).name||id,
-      batches:cnt[id],packs:cnt[id]*batchSize}));
-    const byItemPacks={}; items.forEach(i=>byItemPacks[i.itemId]=i.packs);
-    const orderNos=[]; byDay[di].forEach(b=>(b.orders||[]).forEach(n=>{ if(orderNos.indexOf(n)<0) orderNos.push(n); }));
+    const d=slotDate(di), k=dateKey(d);
+    const cnt={}, priNos={};
+    byDay[di].forEach(b=>{ const key=(b.pri?'pri:':'')+b.itemId; cnt[key]=(cnt[key]||0)+1;
+      if(b.pri) b.orders.forEach(n=>{ (priNos[key]=priNos[key]||[]); if(priNos[key].indexOf(n)<0) priNos[key].push(n); }); });
+    const items=Object.keys(cnt).map(key=>{ const pri=key.indexOf('pri:')===0, id=pri?key.slice(4):key;
+      return {itemId:id,pri,name:(pri?'⚡急單 #'+priNos[key].join('、#')+' ':'')+((itemById[id]||{}).name||id),
+        batches:cnt[key],packs:cnt[key]*batchSize}; });
+    const byItemPacks={}; items.forEach(i=>byItemPacks[i.itemId]=(byItemPacks[i.itemId]||0)+i.packs);
+    const orderNos=[]; byDay[di].forEach(b=>!b.pri&&(b.orders||[]).forEach(n=>{ if(orderNos.indexOf(n)<0) orderNos.push(n); }));
     orderNos.sort((a,b)=>a-b);
-    return {dayIndex:di,dateKey:k,dateText:dateText(d),items,orderNos,cap:slot.cap,customCap:slot.custom,
+    return {dayIndex:di,dateKey:k,dateText:dateText(d),items,orderNos,cap:capOf(k),customCap:caps[k]!=null,
       totalBatches:byDay[di].length,totalPacks:byDay[di].length*batchSize,
       materials:calcMaterials(byItemPacks,S.recipes)};
   });
@@ -335,7 +395,7 @@ function buildPlan(S,groupId){
       batches:b,made:b*batchSize,surplus:b*batchSize-need};
   });
 
-  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,
+  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,ownUsed,
     // 可取貨日 = 製作日 + pickup_offset_days（預設 2 天）；0 = 已備好
     readyDate:di=>{ if(di===0) return '✅ 已備好'; const d=di&&slotDate(di); if(!d) return '—';
       const p=new Date(d); p.setDate(p.getDate()+pickupOffset); return dateText(p); }};
