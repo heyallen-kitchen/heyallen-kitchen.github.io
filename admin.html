@@ -201,7 +201,8 @@ function productionDay(n,startDate,skipWeekends,offDays){
 }
 
 /** 急單（settings.production.priority_orders = [訂單 id]）：不分團次，
- *  先拿成品庫存、從今天（今天已登記生產就從明天）開始最先排，佔掉那幾天的產能。 */
+ *  舊團用剩的成品庫存先給它，從 priority_from 或今天（今天已登記生產就從明天）開始最先排，
+ *  佔掉那幾天的產能。 */
 function priorityPlan(S){
   const prod=S.settings.production||{};
   const batchSize=Math.max(1,Number(prod.batch_size)||5);
@@ -215,6 +216,16 @@ function priorityPlan(S){
   const orders=ids.map(id=>S.orders.find(o=>o.id===id))
     .filter(o=>o&&o.status!=='cancelled'&&o.status!=='delivered');
   const avail={}; (S.finStock||[]).forEach(f=>avail[f.id]=Math.max(0,Number(f.stock)||0));
+  // 成品庫存先保留給「最近 45 天還在生產」的舊團（不含急單），剩下的才給急單
+  const today=todayKey(), recentFrom=addDaysKey(today,-45);
+  const logGroup=p=>groupOfTime(S,String(p.produced_on).slice(0,10)+'T12:00:00+08:00');
+  const newestId=S.groups.length?Math.max.apply(null,S.groups.map(g=>g.id)):0;
+  S.groups.filter(e=>e.id<newestId).forEach(e=>{
+    if(!S.prod.some(p=>String(p.produced_on).slice(0,10)>=recentFrom&&logGroup(p)===e.id)) return;
+    S.orders.filter(o=>o.group_id===e.id&&o.status!=='cancelled'&&o.status!=='delivered'&&ids.indexOf(o.id)<0)
+      .forEach(o=>S.orderItems.filter(l=>l.order_id===o.id&&itemById[l.item_id]&&itemById[l.item_id].counts_capacity)
+        .forEach(l=>{ avail[l.item_id]=Math.max(0,(avail[l.item_id]||0)-l.qty); }));
+  });
   const consumed={}, perOrder={}, batches=[], batchList={}, left={};
   orders.forEach(o=>{
     const po=perOrder[o.id]={fromStock:{},batches:[]};
@@ -237,8 +248,9 @@ function priorityPlan(S){
         left[f]-=q;
       });
   });
-  const today=todayKey();
+  // 從 priority_from（有設的話）或今天開始排；今天已登記生產就從明天
   let k=S.prod.some(p=>String(p.produced_on).slice(0,10)===today)?addDaysKey(today,1):today;
+  if(prod.priority_from&&String(prod.priority_from).slice(0,10)>k) k=String(prod.priority_from).slice(0,10);
   const usedOn={};
   batches.forEach(b=>{
     for(let g=0;g<3000;g++){
