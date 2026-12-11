@@ -437,6 +437,7 @@ function groupOfTime(S,t){
   return gid;
 }
 const INCOME_CAT='額外收入';
+const RAW_CAT='原料';
 function calcSummary(S,groupId){
   const orders=S.orders.filter(o=>o.group_id===groupId&&o.status!=='cancelled');
   const ids={}; orders.forEach(o=>ids[o.id]=true);
@@ -460,7 +461,10 @@ function calcSummary(S,groupId){
   const incomes=groupEx.filter(e=>e.category===INCOME_CAT);
   const extraIncome=incomes.reduce((s,e)=>s+Number(e.amount||0),0);
   const expenses=groupEx.filter(e=>e.category!==INCOME_CAT);
-  const otherCost=expenses.reduce((s,e)=>s+Number(e.amount||0),0);
+  // 類別「原料」的支出＝原料採購（記帳登記），算進「實際採購」，不算「其他支出」，避免毛利重複扣原料
+  const isRaw=e=>e.category===RAW_CAT;
+  const rawExpense=expenses.filter(isRaw).reduce((s,e)=>s+Number(e.amount||0),0);
+  const otherCost=expenses.filter(e=>!isRaw(e)).reduce((s,e)=>s+Number(e.amount||0),0);
   // 進貨依日期分團：算到「建立時間在進貨之前、最晚建立的那一團」，
   // 比第一團還早的進貨算第一團
   const purchaseSpend=(S.movements||[]).filter(m=>m.kind==='purchase'&&m.target==='material'&&
@@ -469,10 +473,10 @@ function calcSummary(S,groupId){
       if(m.amount!=null) return s+Number(m.amount);
       const mat=S.materials.find(x=>x.id===m.ref_id);
       return s+Number(m.delta)*(mat?Number(mat.unit_cost||0):0);
-    },0);
+    },0)+rawExpense;
 
   return {orders,rows,revenue,paidRevenue,unpaidRevenue:revenue-paidRevenue,
-    materialCost,otherCost,expenses,purchaseSpend,incomes,extraIncome,
+    materialCost,otherCost,rawExpense,expenses,purchaseSpend,incomes,extraIncome,
     grossProfit:revenue+extraIncome-materialCost-otherCost,
     totalPacks:orders.reduce((s,o)=>s+Number(o.total_packs||0),0),
     avgOrder:orders.length?revenue/orders.length:0};
@@ -917,7 +921,7 @@ function viewFinance(){
   }
   h+='</div>';
 
-  h+='<div class="card"><h2>💳 其他支出<span class="right">'+
+  h+='<div class="card"><h2>💳 支出紀錄<span class="right">'+
      '<button class="btn sm" onclick="openExpense()">＋ 新增支出</button></span></h2>';
   if(!sum.expenses.length) h+='<div class="empty">還沒有登記其他支出。</div>';
   else{
@@ -929,7 +933,8 @@ function viewFinance(){
         esc(e.note||'')+'</td><td class="num">'+fmtMoney(e.amount)+'</td>'+
         '<td><button class="btn sm plain" onclick="delExpense('+e.id+')">刪除</button></td></tr>');
     h+='</tbody><tfoot><tr><td colspan="3">合計</td><td class="num">'+
-       fmtMoney(sum.otherCost)+'</td><td></td></tr></tfoot></table></div>';
+       fmtMoney(sum.otherCost+sum.rawExpense)+'</td><td></td></tr></tfoot></table></div>'+
+       (sum.rawExpense?'<div style="font-size:12px;color:var(--muted);margin-top:6px">其中「原料」'+fmtMoney(sum.rawExpense)+' 算在實際原料採購；其他支出 '+fmtMoney(sum.otherCost)+'</div>':'');
   }
   return h+'</div>';
 }
