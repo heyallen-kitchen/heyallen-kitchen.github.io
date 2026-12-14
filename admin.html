@@ -284,10 +284,11 @@ function buildPlan(S,groupId,opts){
   const capLines=o=>(linesByOrder[o.id]||[])
     .filter(l=>itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
     .sort((a,b)=>(itemById[a.item_id].sort_order||0)-(itemById[b.item_id].sort_order||0));
-  // 延後出貨的訂單（production.defer_orders：{訂單id:"YYYY-MM-DD"}）排在最後，成品和批次先給其他訂單
+  // 已標「可取貨」的訂單先拿成品；延後出貨的訂單（production.defer_orders：{訂單id:"YYYY-MM-DD"}）排在最後
   const deferOf=o=>(prod.defer_orders||{})[o.id]||null;
+  const rank=o=>o.status==='ready'?0:deferOf(o)?2:1;
   const orders=S.orders.filter(o=>o.group_id===groupId&&o.status!=='cancelled')
-    .sort((a,b)=>(deferOf(a)?1:0)-(deferOf(b)?1:0)||(a.order_no||0)-(b.order_no||0));
+    .sort((a,b)=>rank(a)-rank(b)||(a.order_no||0)-(b.order_no||0));
   const logGroup=p=>groupOfTime(S,String(p.produced_on).slice(0,10)+'T12:00:00+08:00');
 
   // 成品庫存：先保留給「最近 45 天還有在生產」的前面團次中還沒出貨的訂單，剩下的才給這一團
