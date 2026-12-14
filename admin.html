@@ -284,8 +284,10 @@ function buildPlan(S,groupId,opts){
   const capLines=o=>(linesByOrder[o.id]||[])
     .filter(l=>itemById[l.item_id]&&itemById[l.item_id].counts_capacity&&l.qty>0)
     .sort((a,b)=>(itemById[a.item_id].sort_order||0)-(itemById[b.item_id].sort_order||0));
+  // 延後出貨的訂單（production.defer_orders：{訂單id:"YYYY-MM-DD"}）排在最後，成品和批次先給其他訂單
+  const deferOf=o=>(prod.defer_orders||{})[o.id]||null;
   const orders=S.orders.filter(o=>o.group_id===groupId&&o.status!=='cancelled')
-    .sort((a,b)=>(a.order_no||0)-(b.order_no||0));
+    .sort((a,b)=>(deferOf(a)?1:0)-(deferOf(b)?1:0)||(a.order_no||0)-(b.order_no||0));
   const logGroup=p=>groupOfTime(S,String(p.produced_on).slice(0,10)+'T12:00:00+08:00');
 
   // 成品庫存：先保留給「最近 45 天還有在生產」的前面團次中還沒出貨的訂單，剩下的才給這一團
@@ -777,6 +779,7 @@ function viewOrders(){
       .sort((a,b)=>((itemById[a.item_id]||{}).sort_order||0)-((itemById[b.item_id]||{}).sort_order||0));
     const content=lines.map(l=>esc(shortItemName(l.item_id,itemById))+'×'+l.qty).join('、');
     const di=PLAN.readyByOrder[o.order_no];
+    const defer=o.status!=='delivered'&&((S.settings.production||{}).defer_orders||{})[o.id];
     const sp={pending:'<span class="pill muted">待處理</span>',
       producing:'<span class="pill warn">製作中</span>',ready:'<span class="pill warn">可取貨</span>',
       delivered:'<span class="pill ok">已出貨</span>',
@@ -788,7 +791,7 @@ function viewOrders(){
       '<td style="font-size:12px;max-width:250px">'+content+'</td>'+
       '<td class="num">'+o.total_packs+'</td>'+
       '<td class="num">'+fmtMoney(o.total_amount)+'</td>'+
-      '<td style="font-size:12px">'+(di!=null?PLAN.readyDate(di):'—')+
+      '<td style="font-size:12px">'+(defer?'<span class="pill warn">⏸ '+dateText(parseDate(defer))+' 後出貨</span>':(di!=null?PLAN.readyDate(di):'—'))+
         (o.note?'<div style="font-size:11px;color:var(--warn);margin-top:2px">📝 '+esc(o.note)+'</div>':'')+'</td>'+
       '<td><button class="btn sm '+(o.paid?'plain':'ghost')+'" onclick="togglePaid('+o.id+','+(!o.paid)+')">'+
         (o.paid?'✓ 已收':'未收')+'</button></td>'+
