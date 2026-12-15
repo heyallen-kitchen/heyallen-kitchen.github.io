@@ -361,6 +361,24 @@ function buildPlan(S,groupId,opts){
     }
   });
   const ownUsed={}; batches.forEach(b=>{ if(b.dateKey) ownUsed[b.dateKey]=(ownUsed[b.dateKey]||0)+1; });
+  // 最後出貨日（production.last_ship_date）：最晚生產日 = 最後出貨日 − 取貨緩衝天數；算出年前還能接多少包（跟訂購表單同一套）
+  let deadline=null;
+  const lastShip=prod.last_ship_date?String(prod.last_ship_date).slice(0,10):'';
+  if(lastShip&&!opts.nested&&!finished&&groupId===newestId){
+    const cutoff=addDaysKey(lastShip,-pickupOffset);
+    let free=0;
+    for(let k=startKey;k<=cutoff;k=addDaysKey(k,1)){
+      const wd=parseDate(k).getDay();
+      if(skipWk&&(wd===0||wd===6)) continue;
+      if(offDays.has(k)) continue;
+      free+=Math.max(0,capOf(k)-(usedOn[k]||0));
+    }
+    const spare={}; Object.keys(left).forEach(f=>{ if(left[f]>0) spare[f]=left[f]; });
+    const lastOwn=Object.keys(ownUsed).sort().pop()||null;
+    const late=!!(lastOwn&&lastOwn>cutoff);
+    deadline={lastShip,cutoff,lastOwn,late,freeBatches:free,spare,
+      remaining:late?0:free*batchSize+Object.keys(spare).reduce((s,f)=>s+spare[f],0)};
+  }
   // 急單一律顯示在每一團的生產計畫（那幾天要做的就是它）
   PRI.batches.forEach(b=>batches.push(b));
   PRI.ids.forEach(id=>{ const o=orders.find(x=>x.id===id); if(o) batchesOf[o.order_no]=PRI.perOrder[id].batches; });
@@ -410,7 +428,7 @@ function buildPlan(S,groupId,opts){
       batches:b,made:b*batchSize,surplus:b*batchSize-need};
   });
 
-  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,ownUsed,
+  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,ownUsed,deadline,
     // 可取貨日 = 製作日 + pickup_offset_days（預設 2 天）；0 = 已備好
     readyDate:di=>{ if(di===0) return '✅ 已備好'; const d=di&&slotDate(di); if(!d) return '—';
       const p=new Date(d); p.setDate(p.getDate()+pickupOffset); return dateText(p); }};
@@ -675,6 +693,17 @@ function viewPlan(){
     '某口味訂 7 包時會做 2 批共 10 包，多的 3 包先給下一張訂單用。<br>'+
     '📋 <b>排程依訂單順序</b>：#1 需要的口味先做，再來 #2、#3…，越早訂的越早可以出貨。<br>'+
     '⏩ <b>提前做完</b>：多做的份登記在今天，已入庫的成品會先分給訂單，後面的排程自動往前移。</div>';
+  const DL=PLAN.deadline;
+  if(DL){
+    const itemName=id=>((S.items.find(i=>i.id===id)||{}).name||id);
+    const sp=Object.keys(DL.spare).map(id=>esc(itemName(id))+' '+DL.spare[id]+' 包');
+    h+=DL.late
+      ?'<div class="banner" style="background:#fdecea;border-color:#f5c2c0">⚠️ <b>最後出貨日 '+dateText(parseDate(DL.lastShip))+'</b>：目前排程最後一批在 '+
+        dateText(parseDate(DL.lastOwn))+'，已經超過最晚生產日 '+dateText(parseDate(DL.cutoff))+'。訂購表單已自動停止接單。</div>'
+      :'<div class="banner info">📅 <b>最後出貨日 '+dateText(parseDate(DL.lastShip))+'</b>（最晚 '+dateText(parseDate(DL.cutoff))+' 生產）：'+
+        '還有 <b>'+DL.freeBatches+' 批</b>空檔'+(sp.length?'，加上零頭 '+sp.join('、'):'')+
+        '，年前還能接約 <b>'+DL.remaining+' 包</b>。'+(DL.remaining<=0?'訂購表單已自動停止接單。':'超過就會自動停止接單。')+'</div>';
+  }
 
   if(!PLAN.flavors.length) return h+'<div class="card"><div class="empty">'+
     '這一團還沒有訂單，所以沒有生產計畫。</div></div>';
