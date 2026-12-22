@@ -326,6 +326,7 @@ function buildPlan(S,groupId,opts){
     orders.forEach(o=>{ if(fullSet[o.id]) capLines(o).forEach(l=>{ avail[l.item_id]=(avail[l.item_id]||0)-l.qty; }); });
   }
   const demand={},ready={},firstSeq={},batchesOf={};
+  const missing={}; // 每筆訂單還缺哪些品項：{訂單id:{品項id:包數}}（庫存依出貨順序分配後）
   const batches=[], batchList={}, left={};
   orders.forEach((o,idx)=>{
     const delivered=o.status==='delivered';
@@ -335,12 +336,14 @@ function buildPlan(S,groupId,opts){
       demand[f]=(demand[f]||0)+l.qty;
       if(firstSeq[f]==null) firstSeq[f]=idx;
       if(delivered||finished){ ready[f]=(ready[f]||0)+l.qty; return; }
-      if(PRI.ids.indexOf(o.id)>=0){ ready[f]=(ready[f]||0)+(PRI.perOrder[o.id].fromStock[f]||0); return; }
+      if(PRI.ids.indexOf(o.id)>=0){ const got=PRI.perOrder[o.id].fromStock[f]||0; ready[f]=(ready[f]||0)+got;
+        if(l.qty>got) (missing[o.id]=missing[o.id]||{})[f]=l.qty-got; return; }
       if(fullSet[o.id]){ ready[f]=(ready[f]||0)+l.qty; return; }
       let q=l.qty;
       const fromStock=Math.min(q,avail[f]||0);
       if(fromStock){ avail[f]-=fromStock; ready[f]=(ready[f]||0)+fromStock; q-=fromStock; }
       if(!q) return;
+      (missing[o.id]=missing[o.id]||{})[f]=q;
       batchList[f]=batchList[f]||[];
       while((left[f]||0)<q){
         const b={itemId:f,batchNo:batchList[f].length,orders:[]};
@@ -446,7 +449,7 @@ function buildPlan(S,groupId,opts){
       batches:b,made:b*batchSize,surplus:b*batchSize-need};
   });
 
-  return {days,history,flavors,readyByOrder,batchSize,batchesPerDay,ownUsed,deadline,
+  return {days,history,flavors,readyByOrder,missing,batchSize,batchesPerDay,ownUsed,deadline,
     // 可取貨日 = 製作日 + pickup_offset_days（預設 2 天）；0 = 已備好
     readyDate:di=>{ if(di===0) return '✅ 已備好'; const d=di&&slotDate(di); if(!d) return '—';
       const p=new Date(d); p.setDate(p.getDate()+pickupOffset); return dateText(p); }};
@@ -814,6 +817,20 @@ function shortItemName(id,itemById){
   return name.replace(/[\p{Extended_Pictographic}️‍]/gu,'').trim();
 }
 
+/** 訂單缺貨標記：只差 1～2 包用橘色提醒，其他列出缺哪些品項 */
+function missingTag(o,itemById){
+  if(o.status==='delivered'||o.status==='cancelled'||o.status==='ready') return '';
+  const m=(PLAN.missing||{})[o.id]; if(!m) return '';
+  const ids=Object.keys(m).sort((a,b)=>((itemById[a]||{}).sort_order||0)-((itemById[b]||{}).sort_order||0));
+  const n=ids.reduce((s,f)=>s+m[f],0);
+  const all=S.orderItems.filter(l=>l.order_id===o.id&&(itemById[l.item_id]||{}).counts_capacity)
+    .reduce((s,l)=>s+l.qty,0);
+  if(n>=all&&n>2) return '<div style="margin-top:4px"><span class="pill muted">全部待做</span></div>';
+  return '<div style="margin-top:4px"><span class="pill '+(n<=2?'warn':'muted')+'" style="white-space:normal;border-radius:8px;line-height:1.6">'+
+    (n<=2?'🔸 只差 '+n+' 包：':'缺 '+n+' 包：')+
+    ids.map(f=>'<span style="white-space:nowrap">'+esc(shortItemName(f,itemById))+'×'+m[f]+'</span>').join('、')+'</span></div>';
+}
+
 function viewOrders(){
   const itemById={}; S.items.forEach(i=>itemById[i.id]=i);
   const orders=S.orders.filter(o=>o.group_id===GID);
@@ -839,7 +856,7 @@ function viewOrders(){
       '<td><b>#'+o.order_no+'</b></td>'+
       '<td>'+esc(o.customer_name)+'<div style="font-size:11px;color:var(--muted)">'+
         esc(o.phone||'')+'</div></td>'+
-      '<td style="font-size:12px;max-width:250px">'+content+'</td>'+
+      '<td style="font-size:12px;min-width:170px;max-width:250px">'+content+missingTag(o,itemById)+'</td>'+
       '<td class="num">'+o.total_packs+'</td>'+
       '<td class="num">'+fmtMoney(o.total_amount)+'</td>'+
       '<td style="font-size:12px">'+(defer?'<span class="pill warn">⏸ '+dateText(parseDate(defer))+' 後出貨</span>':o.status==='ready'?'✅ 已備好':(di!=null?PLAN.readyDate(di):'—'))+
